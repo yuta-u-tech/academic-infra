@@ -82,13 +82,25 @@ jobs:
           python3 -m pip install --break-system-packages -r .academic-infra/requirements.txt || \
             python3 -m pip install -r .academic-infra/requirements.txt
 
+      # 章がまだ無い新規科目リポジトリ（scaffold 直後）では、ビルドも Drive 更新も
+      # 意味が無い。失敗させず以降のステップをスキップする。
+      - name: 章の有無を確認
+        id: chapters
+        run: |
+          python3 .academic-infra/scripts/build_artifacts.py \
+            --repo-root "${{ inputs.repo-root }}" --check-chapters >> "$GITHUB_OUTPUT"
+          grep -q '^has_chapters=true' "$GITHUB_OUTPUT" || \
+            echo "::notice::REVIEW-ID 付きの章がまだ無いため、ビルドと Drive 更新をスキップしました。"
+
       - name: 成果物をビルド
+        if: ${{ steps.chapters.outputs.has_chapters == 'true' }}
         run: |
           python3 .academic-infra/scripts/build_artifacts.py \
             --repo-root "${{ inputs.repo-root }}" \
             --repository "${GITHUB_REPOSITORY}"
 
       - name: Artifact 名を決定
+        if: ${{ steps.chapters.outputs.has_chapters == 'true' }}
         id: artifact-name
         run: |
           # repo-root "." はレガシー（ネストなし）科目との互換用にそのまま "document" にする。
@@ -101,6 +113,7 @@ jobs:
           fi
 
       - name: Artifact に保存
+        if: ${{ steps.chapters.outputs.has_chapters == 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.artifact-name.outputs.name }}
@@ -116,7 +129,7 @@ jobs:
       # Drive は main への merge 後だけ更新する。PR ごとに同期すると、
       # 未マージの内容が閲覧者のナレッジベースに混ざる。
       - name: Google Drive を更新
-        if: ${{ inputs.publish && env.HAS_DRIVE_CREDENTIALS == 'true' }}
+        if: ${{ steps.chapters.outputs.has_chapters == 'true' && inputs.publish && env.HAS_DRIVE_CREDENTIALS == 'true' }}
         env:
           GDRIVE_OAUTH_CLIENT_ID: ${{ secrets.GDRIVE_OAUTH_CLIENT_ID }}
           GDRIVE_OAUTH_CLIENT_SECRET: ${{ secrets.GDRIVE_OAUTH_CLIENT_SECRET }}
@@ -131,7 +144,7 @@ jobs:
       # レビュー用の下書き。親フォルダ (Academic Materials) 直下の Drafts に
       # 該当章だけを切り出してアップロードし、本番の latest.pdf/sections には触れない。
       - name: Google Drive の Drafts へ章単位でアップロード
-        if: ${{ !inputs.publish && inputs['draft-chapter'] != '' && env.HAS_DRIVE_CREDENTIALS == 'true' }}
+        if: ${{ steps.chapters.outputs.has_chapters == 'true' && !inputs.publish && inputs['draft-chapter'] != '' && env.HAS_DRIVE_CREDENTIALS == 'true' }}
         env:
           GDRIVE_OAUTH_CLIENT_ID: ${{ secrets.GDRIVE_OAUTH_CLIENT_ID }}
           GDRIVE_OAUTH_CLIENT_SECRET: ${{ secrets.GDRIVE_OAUTH_CLIENT_SECRET }}
@@ -147,7 +160,7 @@ jobs:
       # 保守用: 誤って作ったサブフォルダの後片付け。dist/ が要るだけで実際は使わないが、
       # main.tex を書き換えたくないだけなので既存のビルド済み dist をそのまま使う。
       - name: 科目フォルダ配下のサブフォルダを削除
-        if: ${{ inputs['delete-course-subfolder'] != '' && env.HAS_DRIVE_CREDENTIALS == 'true' }}
+        if: ${{ steps.chapters.outputs.has_chapters == 'true' && inputs['delete-course-subfolder'] != '' && env.HAS_DRIVE_CREDENTIALS == 'true' }}
         env:
           GDRIVE_OAUTH_CLIENT_ID: ${{ secrets.GDRIVE_OAUTH_CLIENT_ID }}
           GDRIVE_OAUTH_CLIENT_SECRET: ${{ secrets.GDRIVE_OAUTH_CLIENT_SECRET }}

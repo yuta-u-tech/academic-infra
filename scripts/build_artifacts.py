@@ -51,6 +51,12 @@ def _parse_arguments() -> argparse.Namespace:
         action="store_true",
         help="LaTeX ビルドを飛ばし、Markdown と manifest だけ生成する",
     )
+    parser.add_argument(
+        "--check-chapters",
+        action="store_true",
+        help="ビルドせず、REVIEW-ID 付きの章があるかだけを判定し has_chapters=true|false を出力する"
+        "（CI が章の無い新規科目リポジトリで失敗せずスキップするため）",
+    )
     return parser.parse_args()
 
 
@@ -87,6 +93,10 @@ def main() -> int:
         return 1
 
     headers = collect_review_headers(config.chapters_dir, repo_root)
+    if arguments.check_chapters:
+        # GITHUB_OUTPUT 形式（key=value）。章が無いのは新規科目リポジトリの正常な初期状態。
+        print(f"has_chapters={'true' if headers else 'false'}")
+        return 0
     if not headers:
         print(
             f"エラー: {config.chapters_dir} に REVIEW-ID ヘッダを持つ .tex がありません。",
