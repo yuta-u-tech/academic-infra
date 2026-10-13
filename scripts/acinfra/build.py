@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -38,6 +41,59 @@ def chapters_in_main(main_tex: Path) -> list[str]:
             continue
         stems.append(Path(group.body.strip()).stem)
     return stems
+
+
+_SUBFILE_LINE = re.compile(r"^[ \t]*\\subfile\{(?P<path>[^}]*)\}.*$", re.MULTILINE)
+
+
+def inject_missing_subfiles(source: str, main_dir: Path, chapter_files: list[Path]) -> str:
+    """Add a `\\subfile` for every chapter file `main.tex` does not include.
+
+    Lecture branches each add their own `\\subfile` line, so parallel PRs
+    conflict on `main.tex` and a merge can silently drop one -- the chapter
+    then builds fine but never reaches `latest.pdf`. Rather than trust every
+    merge, the build supplies the missing lines itself, in chapter order.
+    """
+    if "\\end{document}" not in source:
+        return source
+    included = {Path(m["path"].strip()).stem for m in _SUBFILE_LINE.finditer(source)}
+    result = source
+    for chapter in sorted(chapter_files, key=lambda path: path.stem):
+        if chapter.stem in included:
+            continue
+        line = f"\\subfile{{{Path(os.path.relpath(chapter, main_dir)).as_posix()}}}\n"
+        later = next(
+            (
+                m
+                for m in _SUBFILE_LINE.finditer(result)
+                if Path(m["path"].strip()).stem > chapter.stem
+            ),
+            None,
+        )
+        if later is not None:
+            result = result[: later.start()] + line + result[later.start() :]
+        else:
+            end = result.rindex("\\end{document}")
+            result = result[:end].rstrip("\n") + "\n" + line + "\n" + result[end:]
+        included.add(chapter.stem)
+    return result
+
+
+@contextmanager
+def chapters_included(main_tex: Path, chapter_files: list[Path]) -> Iterator[list[str]]:
+    """Temporarily patch `main_tex` so every chapter is included; restore on exit."""
+    original = main_tex.read_text(encoding="utf-8")
+    patched = inject_missing_subfiles(original, main_tex.parent, chapter_files)
+    added = sorted(
+        {c.stem for c in chapter_files} - {Path(m["path"].strip()).stem for m in _SUBFILE_LINE.finditer(original)}
+    ) if patched != original else []
+    if patched != original:
+        main_tex.write_text(patched, encoding="utf-8")
+    try:
+        yield added
+    finally:
+        if patched != original:
+            main_tex.write_text(original, encoding="utf-8")
 
 
 _OUTPUT_WRITTEN = re.compile(r"Output written on .*?\((?P<pages>\d+) pages?,")

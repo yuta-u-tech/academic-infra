@@ -24,7 +24,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from acinfra.build import build_pdf, chapters_in_main, stage_pdf
+from acinfra.build import build_pdf, chapters_in_main, chapters_included, stage_pdf
 from acinfra.config import CourseConfig, load_course_config
 from acinfra.manifest import build_manifest, write_manifest
 from acinfra.markdown import convert_to_markdown
@@ -104,21 +104,25 @@ def main() -> int:
         )
         return 1
 
-    included = chapters_in_main(config.main_tex)
     repository = arguments.repository or "unknown"
     pages: dict[str, int] = {}
     total_pages = 0
 
-    if not arguments.skip_pdf:
-        try:
-            result = build_pdf(config)
-        except RuntimeError as error:
-            print(f"ビルドエラー: {error}", file=sys.stderr)
-            return 1
-        stage_pdf(result, config)
-        pages = read_chapter_pages(result.aux)
-        total_pages = result.total_pages
-        shutil.copy2(result.log, config.output_dir / "build.log")
+    # main.tex may have lost a \subfile in a merge; supply it for the build only.
+    with chapters_included(config.main_tex, [repo_root / h.source_file for h in headers]) as added:
+        if added:
+            print(f"通知: main.tex に無い章を自動で \\subfile してビルドします: {', '.join(added)}")
+        included = chapters_in_main(config.main_tex)
+        if not arguments.skip_pdf:
+            try:
+                result = build_pdf(config)
+            except RuntimeError as error:
+                print(f"ビルドエラー: {error}", file=sys.stderr)
+                return 1
+            stage_pdf(result, config)
+            pages = read_chapter_pages(result.aux)
+            total_pages = result.total_pages
+            shutil.copy2(result.log, config.output_dir / "build.log")
 
     config.output_dir.mkdir(parents=True, exist_ok=True)
     all_sections: list[Section] = []
