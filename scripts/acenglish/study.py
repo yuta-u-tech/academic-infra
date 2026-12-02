@@ -18,6 +18,7 @@ from typing import Any
 from .db import now_iso
 from .diagnose import ErrorCause, classify, escalate, next_action, open_revision_candidate
 from .items import GrammarItem, ListeningItem, ReadingBlankItem, ReadingItem, VocabItem
+from . import history
 from .model import AttemptSignals, schedule_review, update_skill_state
 
 _ITEM_TYPES = {
@@ -62,7 +63,9 @@ def start_session(connection: sqlite3.Connection, course_id: str, note: str | No
         (course_id, now_iso(), note),
     )
     connection.commit()
-    return int(cursor.lastrowid)
+    session_id = int(cursor.lastrowid)
+    history.record_session(connection, session_id)
+    return session_id
 
 
 def end_session(connection: sqlite3.Connection, session_id: int) -> None:
@@ -161,6 +164,7 @@ def answer(
         connection.commit()
         candidate_id = _open_candidate(connection, row, item, skill_state)
 
+    history.record_attempt(connection, attempt_id)
     return AnswerOutcome(
         attempt_id=attempt_id,
         correct=correct,
@@ -265,7 +269,9 @@ def grade(connection: sqlite3.Connection, attempt_id: int, value: int) -> dict:
         self_confidence=confidence,
         days_since_last=row["days_since_last"],
     )
-    return schedule_review(connection, row["item_id"], row["review_id"], signals)
+    review = schedule_review(connection, row["item_id"], row["review_id"], signals)
+    history.record_grade(connection, attempt_id)
+    return review
 
 
 def _open_candidate(

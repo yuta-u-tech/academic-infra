@@ -103,3 +103,49 @@ def _assert_replay_matches_db_from(events, db):
 def test_unknown_event_type_is_rejected():
     with pytest.raises(ValueError):
         history.replay([{"type": "mystery", "uid": "x"}])
+
+
+# --- study.py の出口での追記 ---------------------------------------------------
+
+def test_study_appends_events_when_history_dir_is_set(tmp_path, db, monkeypatch):
+    log = tmp_path / "log"
+    monkeypatch.setenv("ACENGLISH_HISTORY_DIR", str(log))
+    _play(db)
+
+    logged = history.load_events(log)
+    assert [e["type"] for e in logged].count("attempt") == 4
+    assert [e["type"] for e in logged].count("grade") == 2
+    # 実時間の追記ログから再計算しても、DB と一致する
+    _assert_replay_matches_db_from_events(logged, db)
+
+
+def _assert_replay_matches_db_from_events(events, db):
+    state, _ = history.replay(events)
+    for row in db.execute("SELECT * FROM skill_state"):
+        got = state[(row["domain"], row["sub_skill"], row["target_ref"])]
+        assert got["mastery"] == pytest.approx(row["mastery"])
+
+
+def test_live_log_equals_export_so_migration_is_idempotent(tmp_path, db, monkeypatch):
+    log = tmp_path / "log"
+    monkeypatch.setenv("ACENGLISH_HISTORY_DIR", str(log))
+    _play(db)
+
+    # 後から全件エクスポートして追記しても、同じ uid は二重にならない
+    assert history.append_events(log, history.export_events(db)) == 0
+
+
+def test_nothing_is_written_without_the_env_var(tmp_path, db, monkeypatch):
+    monkeypatch.delenv("ACENGLISH_HISTORY_DIR", raising=False)
+    _play(db)
+    assert not list(tmp_path.glob("**/*.jsonl"))
+
+
+def test_logging_failure_does_not_break_learning(tmp_path, db, monkeypatch, capsys):
+    blocked = tmp_path / "not-a-dir"
+    blocked.write_text("x")
+    monkeypatch.setenv("ACENGLISH_HISTORY_DIR", str(blocked))
+    _play(db)  # 例外にならない
+
+    assert db.execute("SELECT count(*) FROM attempt").fetchone()[0] == 4
+    assert "history" in capsys.readouterr().err

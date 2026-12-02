@@ -17,11 +17,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
+import sys
 from collections import defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from .db import now_iso
 from .model import (
     _CONFIDENCE_SCALE,
     AttemptSignals,
@@ -50,55 +53,104 @@ def item_ref(review_id: str, kind: str, created_at: str, payload: str) -> str:
 
 # --- DB -> events -------------------------------------------------------------
 
+_ATTEMPT_SQL = """
+    SELECT a.*, gi.kind AS item_kind, gi.created_at AS item_created_at, gi.payload AS item_payload
+    FROM attempt a JOIN generated_item gi ON gi.id = a.item_id
+"""
+
+
+def _session_event(r: sqlite3.Row) -> dict:
+    return {
+        "type": "session",
+        "uid": f"legacy-s{r['id']}",
+        "course_id": r["course_id"],
+        "started_at": r["started_at"],
+        "ended_at": r["ended_at"],
+        "note": r["note"],
+    }
+
+
+def _attempt_event(r: sqlite3.Row) -> dict:
+    return {
+        "type": "attempt",
+        "uid": f"legacy-a{r['id']}",
+        "session_uid": f"legacy-s{r['session_id']}",
+        "item_ref": item_ref(r["review_id"], r["item_kind"], r["item_created_at"], r["item_payload"]),
+        **{f: r[f] for f in _ATTEMPT_FIELDS},
+        "correct": bool(r["correct"]),
+        "hint_used": bool(r["hint_used"]),
+        "self_confidence": None,
+    }
+
+
+def _grade_event(r: sqlite3.Row, created_at: str | None = None) -> dict:
+    return {
+        "type": "grade",
+        "uid": f"legacy-a{r['id']}:grade",
+        "attempt_uid": f"legacy-a{r['id']}",
+        "confidence": r["self_confidence"],
+        "created_at": created_at or r["created_at"],
+    }
+
+
 def export_events(connection: sqlite3.Connection) -> list[dict]:
     """DB の学習記録をイベント列にする（移行・検証用）。
 
     移行時の仮定: 既存 attempt.self_confidence は全て事後の自己申告(grade)とみなし、
     回答時の自信は null とする。実データでこの仮定の下で mastery が全件一致することを確認済み。
+    uid は DB の行 id から決まるので、study.py からの追記と同じ値になる（二重に記録されない）。
     """
-    events: list[dict] = [
-        {
-            "type": "session",
-            "uid": f"legacy-s{r['id']}",
-            "course_id": r["course_id"],
-            "started_at": r["started_at"],
-            "ended_at": r["ended_at"],
-            "note": r["note"],
-        }
-        for r in connection.execute("SELECT * FROM learning_session ORDER BY id")
-    ]
-    rows = connection.execute(
-        """
-        SELECT a.*, gi.kind AS item_kind, gi.created_at AS item_created_at, gi.payload AS item_payload
-        FROM attempt a JOIN generated_item gi ON gi.id = a.item_id
-        ORDER BY a.id
-        """
-    )
-    for r in rows:
-        uid = f"legacy-a{r['id']}"
-        events.append(
-            {
-                "type": "attempt",
-                "uid": uid,
-                "session_uid": f"legacy-s{r['session_id']}",
-                "item_ref": item_ref(r["review_id"], r["item_kind"], r["item_created_at"], r["item_payload"]),
-                **{f: r[f] for f in _ATTEMPT_FIELDS},
-                "correct": bool(r["correct"]),
-                "hint_used": bool(r["hint_used"]),
-                "self_confidence": None,
-            }
-        )
+    events = [_session_event(r) for r in connection.execute("SELECT * FROM learning_session ORDER BY id")]
+    for r in connection.execute(_ATTEMPT_SQL + " ORDER BY a.id"):
+        events.append(_attempt_event(r))
         if r["self_confidence"] is not None:
-            events.append(
-                {
-                    "type": "grade",
-                    "uid": f"{uid}:grade",
-                    "attempt_uid": uid,
-                    "confidence": r["self_confidence"],
-                    "created_at": r["created_at"],
-                }
-            )
+            events.append(_grade_event(r))
     return events
+
+
+# --- study.py の出口から呼ぶ追記 ------------------------------------------------
+
+HISTORY_DIR_ENV = "ACENGLISH_HISTORY_DIR"
+
+
+def _live_root() -> Path | None:
+    value = os.environ.get(HISTORY_DIR_ENV)
+    return Path(value) if value else None
+
+
+def _safely(action) -> None:
+    """追記の失敗で学習そのものを止めない。ただし黙って捨てず stderr に出す。"""
+    root = _live_root()
+    if root is None:
+        return
+    try:
+        action(root)
+    except Exception as error:  # noqa: BLE001 - 学習記録(SQLite)を優先する
+        print(f"[history] 追記に失敗しました ({root}): {error}", file=sys.stderr)
+
+
+def record_session(connection: sqlite3.Connection, session_id: int) -> None:
+    def write(root: Path) -> None:
+        row = connection.execute("SELECT * FROM learning_session WHERE id = ?", (session_id,)).fetchone()
+        append_events(root, [_session_event(row)])
+
+    _safely(write)
+
+
+def record_attempt(connection: sqlite3.Connection, attempt_id: int) -> None:
+    def write(root: Path) -> None:
+        row = connection.execute(_ATTEMPT_SQL + " WHERE a.id = ?", (attempt_id,)).fetchone()
+        append_events(root, [_attempt_event(row)])
+
+    _safely(write)
+
+
+def record_grade(connection: sqlite3.Connection, attempt_id: int) -> None:
+    def write(root: Path) -> None:
+        row = connection.execute("SELECT * FROM attempt WHERE id = ?", (attempt_id,)).fetchone()
+        append_events(root, [_grade_event(row, created_at=now_iso())])
+
+    _safely(write)
 
 
 # --- events -> state ----------------------------------------------------------
