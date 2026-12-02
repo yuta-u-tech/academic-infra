@@ -91,7 +91,9 @@ def test_jsonl_roundtrip_by_month_and_dedup(tmp_path, db):
 
     loaded = history.load_events(tmp_path)
     assert loaded == events
-    assert list(tmp_path.glob("attempts/*.jsonl"))
+    # 日ごとのファイル（書いたあと変わらない・sparse-checkout で日単位に絞れる）
+    assert list(tmp_path.glob("attempts/????-??/??.jsonl"))
+    assert list(tmp_path.glob("sessions/????-??/??.jsonl"))
     _assert_replay_matches_db_from(loaded, db)
 
 
@@ -165,3 +167,62 @@ def test_items_export_keeps_payload_and_ref_matches_attempts(tmp_path, db):
     assert history.append_items(tmp_path, items) == len(items)
     assert history.append_items(tmp_path, items) == 0  # 再実行は二重にならない
     assert history.load_items(tmp_path) == items
+
+
+# --- 日ごとの分割とチェックポイント --------------------------------------------
+
+def _synthetic_events():
+    """3日にまたがる履歴。2日目に自己申告つき、3日目は同じ問題への再回答。"""
+    base = {
+        "type": "attempt", "session_uid": "s", "item_ref": "r1@vocab@t@x", "review_id": "r1",
+        "domain": "vocabulary", "sub_skill": "recall", "response": "a", "elapsed_ms": 3000,
+        "retry_count": 0, "error_cause": None, "edit_distance": None, "days_since_last": 1.0,
+        "hint_used": False, "self_confidence": None,
+    }
+    def attempt(n, day, correct, ms):
+        return {**base, "uid": f"a{n}", "created_at": f"2026-12-0{day}T09:00:0{n}+00:00", "correct": correct, "elapsed_ms": ms}
+    return [
+        {"type": "session", "uid": "s", "course_id": "english", "started_at": "2026-12-01T08:00:00+00:00", "ended_at": None, "note": None},
+        attempt(1, 1, True, 2000),
+        attempt(2, 2, False, 9000),
+        {"type": "grade", "uid": "a2:grade", "attempt_uid": "a2", "confidence": 0.34, "created_at": "2026-12-02T09:00:05+00:00"},
+        attempt(3, 3, True, 4000),
+        attempt(4, 3, True, 6000),
+    ]
+
+
+def test_replay_from_snapshot_equals_full_replay():
+    events = _synthetic_events()
+    full = history.replay(events)
+
+    snapshot = history.build_snapshot(events, through="2026-12-02")
+    later = [e for e in events if history.event_date(e) > "2026-12-02"]
+    assert len(later) < len(events)  # 実際に読む量が減っている
+
+    assert history.replay(later, snapshot=snapshot) == full
+
+
+def test_snapshot_survives_json_roundtrip(tmp_path):
+    events = _synthetic_events()
+    history.write_snapshot(tmp_path, history.build_snapshot(events, through="2026-12-02"))
+    snapshot = history.load_snapshot(tmp_path)
+
+    later = [e for e in events if history.event_date(e) > "2026-12-02"]
+    assert history.replay(later, snapshot=snapshot) == history.replay(events)
+
+
+def test_load_events_since_reads_only_newer_days(tmp_path):
+    events = _synthetic_events()
+    history.append_events(tmp_path, events)
+
+    newer = history.load_events(tmp_path, since="2026-12-02")
+    assert {history.event_date(e) for e in newer} == {"2026-12-03"}
+
+
+def test_grade_for_an_attempt_before_the_snapshot_is_reported():
+    events = _synthetic_events()
+    snapshot = history.build_snapshot(events, through="2026-12-02")
+    stray = {"type": "grade", "uid": "a1:grade", "attempt_uid": "a1", "confidence": 1.0, "created_at": "2026-12-03T00:00:00+00:00"}
+
+    with pytest.raises(ValueError, match="a1"):
+        history.replay([stray], snapshot=snapshot)

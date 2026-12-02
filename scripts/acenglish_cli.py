@@ -179,6 +179,18 @@ def _cmd_history_export(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_history_snapshot(args: argparse.Namespace) -> int:
+    """チェックポイント state/snapshot.json を作る。既定は昨日(UTC)まで（当日分は後から増えるため含めない）。"""
+    from datetime import timedelta
+
+    from acenglish import history
+
+    through = args.through or f"{datetime.now(timezone.utc) - timedelta(days=1):%Y-%m-%d}"
+    path = history.write_snapshot(args.root, history.build_snapshot(history.load_events(args.root), through))
+    print(f"スナップショット: {path}  (through {through})")
+    return 0
+
+
 def _cmd_schema(args: argparse.Namespace) -> int:
     for path in write_json_schemas():
         print(f"書き出し: {path}")
@@ -352,6 +364,13 @@ def main() -> int:
     )
     history_export.add_argument("--root", type=Path, required=True, help="english-history の作業コピー")
     history_export.set_defaults(func=_cmd_history_export)
+
+    history_snapshot = subparsers.add_parser(
+        "history-snapshot", help="追記ログからチェックポイント(state/snapshot.json)を作る"
+    )
+    history_snapshot.add_argument("--root", type=Path, required=True)
+    history_snapshot.add_argument("--through", help="YYYY-MM-DD(含む)。既定: 昨日(UTC)")
+    history_snapshot.set_defaults(func=_cmd_history_snapshot)
 
     schema = subparsers.add_parser("schema", help="JSON Schema を書き出す")
     schema.set_defaults(func=_cmd_schema)

@@ -182,36 +182,106 @@ def _schedule(prior: tuple[int, float, int], signals: AttemptSignals) -> tuple[i
     return sm2(*prior, grade)
 
 
-def replay(events: list[dict]) -> tuple[dict, dict]:
+def event_date(event: dict) -> str:
+    """イベントの日付(UTC, YYYY-MM-DD)。ファイル分割とスナップショットの境界に使う。"""
+    stamp = event["started_at"] if event["type"] == "session" else event["created_at"]
+    return stamp[:10]
+
+
+def _new_state() -> dict:
+    return {"skills": {}, "latencies": defaultdict(list), "queue": {}, "attempts": {}, "before": {}}
+
+
+def replay(events: list[dict], snapshot: dict | None = None) -> tuple[dict, dict]:
     """イベント列から (skill_state, review_queue) を再計算する。
 
     skill_state のキーは (domain, sub_skill, review_id)、review_queue のキーは item_ref。
     ロジックは model.update_skill_state / schedule_review / study.grade と同じ。
+    `snapshot` を渡すと、その時点の状態から続きのイベントだけを適用する。
     """
-    skills: dict[tuple, dict] = {}
-    latencies: dict[tuple, list[int]] = defaultdict(list)
-    queue: dict[str, dict] = {}
-    attempts: dict[str, dict] = {}
-    before: dict[str, tuple[int, float, int] | None] = {}
+    state = _restore(snapshot) if snapshot else _new_state()
+    _apply(state, events)
+    return _finish(state)
 
+
+def _apply(state: dict, events: list[dict]) -> None:
     for event in events:
         kind = event.get("type")
         if kind == "session":
             continue
         if kind == "attempt":
-            attempts[event["uid"]] = event
-            _apply_attempt(event, skills, latencies, queue, before)
+            state["attempts"][event["uid"]] = event
+            _apply_attempt(event, state)
         elif kind == "grade":
-            _apply_grade(event, attempts, queue, before)
+            _apply_grade(event, state)
         else:
             raise ValueError(f"未知のイベント種別: {kind!r}")
 
-    for key, state in skills.items():
-        state["latency_ms_p50"] = _median(latencies[key])
-    return skills, queue
+
+def _finish(state: dict) -> tuple[dict, dict]:
+    skills = {key: dict(value) for key, value in state["skills"].items()}
+    for key, value in skills.items():
+        value["latency_ms_p50"] = _median(state["latencies"][key])
+    return skills, state["queue"]
 
 
-def _apply_attempt(event, skills, latencies, queue, before) -> None:
+# --- チェックポイント(state/snapshot.json) -------------------------------------
+# 派生値のキャッシュ。壊れたり古くなったら捨ててログから作り直せる。
+# 「どこまで取り込んだか」を日付で持ち、それより後の日のファイルだけを読めばよくする。
+# 最終日の回答は tail として残す（直後の自己申告 grade が巻き戻せるように）。
+
+SNAPSHOT_VERSION = 1
+
+
+def build_snapshot(events: list[dict], through: str) -> dict:
+    """`through`(YYYY-MM-DD, 含む)までのイベントを取り込んだ状態を作る。"""
+    state = _new_state()
+    _apply(state, [e for e in events if event_date(e) <= through])
+    last_day = max((event_date(e) for e in events if e["type"] == "attempt" and event_date(e) <= through), default=None)
+    tail = [e for e in state["attempts"].values() if event_date(e) == last_day]
+    return {
+        "version": SNAPSHOT_VERSION,
+        "through": through,
+        "skills": [{"key": list(k), **v} for k, v in state["skills"].items()],
+        "latencies": [{"key": list(k), "values": v} for k, v in state["latencies"].items()],
+        "queue": [{"ref": ref, **{**v, "state": list(v["state"])}} for ref, v in state["queue"].items()],
+        "tail": [{"attempt": e, "before": state["before"].get(e["uid"])} for e in tail],
+    }
+
+
+def _restore(snapshot: dict) -> dict:
+    if snapshot.get("version") != SNAPSHOT_VERSION:
+        raise ValueError(f"未対応のスナップショット版: {snapshot.get('version')!r}")
+    state = _new_state()
+    for row in snapshot["skills"]:
+        state["skills"][tuple(row["key"])] = {k: v for k, v in row.items() if k != "key"}
+    for row in snapshot["latencies"]:
+        state["latencies"][tuple(row["key"])] = list(row["values"])
+    for row in snapshot["queue"]:
+        value = {k: v for k, v in row.items() if k != "ref"}
+        value["state"] = tuple(value["state"])
+        state["queue"][row["ref"]] = value
+    for row in snapshot["tail"]:
+        state["attempts"][row["attempt"]["uid"]] = row["attempt"]
+        before = row["before"]
+        state["before"][row["attempt"]["uid"]] = tuple(before) if before else None
+    return state
+
+
+def write_snapshot(root: Path, snapshot: dict) -> Path:
+    path = root / "state" / "snapshot.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(snapshot, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
+    return path
+
+
+def load_snapshot(root: Path) -> dict | None:
+    path = root / "state" / "snapshot.json"
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+
+
+def _apply_attempt(event, state) -> None:
+    skills, latencies, queue, before = state["skills"], state["latencies"], state["queue"], state["before"]
     signals = _signals(event, confidence=event["self_confidence"])
     key = (event["domain"], event["sub_skill"], event["review_id"])
     prev = skills.get(key, {"mastery": 0.0, "hint_rate": 0.0, "error_streak": 0, "attempts": 0, "retention_days": None})
@@ -237,9 +307,12 @@ def _apply_attempt(event, skills, latencies, queue, before) -> None:
     _store_queue(queue, ref, event["review_id"], _schedule(prior, signals), event["created_at"])
 
 
-def _apply_grade(event, attempts, queue, before) -> None:
+def _apply_grade(event, state) -> None:
     """study.grade(): 回答直後の地点へ巻き戻し、自己申告つきで復習間隔だけ引き直す。"""
-    attempt = attempts[event["attempt_uid"]]
+    queue, before = state["queue"], state["before"]
+    attempt = state["attempts"].get(event["attempt_uid"])
+    if attempt is None:
+        raise ValueError(f"自己申告の対象の回答が見つかりません(スナップショットより前か未取り込み): {event['attempt_uid']}")
     ref = attempt["item_ref"]
     prior = before[attempt["uid"]] or (0, 2.5, 0)
     confidence = event["confidence"]
@@ -264,20 +337,25 @@ def _store_queue(queue, ref, review_id, state, at: str) -> None:
 # --- jsonl --------------------------------------------------------------------
 
 def _event_path(root: Path, event: dict) -> Path:
-    if event["type"] == "session":
-        return root / "sessions" / f"{event['started_at'][:7]}.jsonl"
-    return root / "attempts" / f"{event['created_at'][:7]}.jsonl"
+    day = event_date(event)
+    folder = "sessions" if event["type"] == "session" else "attempts"
+    return root / folder / day[:7] / f"{day[8:10]}.jsonl"
 
 
 def _item_path(root: Path, item: dict) -> Path:
     return root / "items" / f"{item['created_at'][:7]}.jsonl"
 
 
-def _read_folders(root: Path, folders: tuple[str, ...]) -> list[dict]:
-    """フォルダは指定順、月は昇順、同じファイル内は書かれた順で読む。"""
+def _read_folders(root: Path, folders: tuple[str, ...], since: str | None = None) -> list[dict]:
+    """フォルダは指定順、日付は昇順、同じファイル内は書かれた順で読む。
+
+    since(YYYY-MM-DD) を渡すと、それより後の日のファイルだけを読む（日単位に分けてある理由）。
+    """
     records: list[dict] = []
     for folder in folders:
-        for path in sorted((root / folder).glob("*.jsonl")):
+        for path in sorted((root / folder).glob("*/*.jsonl" if folder != "items" else "*.jsonl")):
+            if since is not None and f"{path.parent.name}-{path.stem}" <= since:
+                continue
             for line in path.read_text(encoding="utf-8").splitlines():
                 if line.strip():
                     records.append(json.loads(line))
@@ -298,8 +376,8 @@ def _append(root: Path, records: list[dict], seen: set[str], key: str, path_for)
     return added
 
 
-def load_events(root: Path) -> list[dict]:
-    return _read_folders(root, ("sessions", "attempts"))
+def load_events(root: Path, since: str | None = None) -> list[dict]:
+    return _read_folders(root, ("sessions", "attempts"), since)
 
 
 def append_events(root: Path, events: list[dict]) -> int:
