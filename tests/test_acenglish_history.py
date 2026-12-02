@@ -149,3 +149,19 @@ def test_logging_failure_does_not_break_learning(tmp_path, db, monkeypatch, caps
 
     assert db.execute("SELECT count(*) FROM attempt").fetchone()[0] == 4
     assert "history" in capsys.readouterr().err
+
+
+# --- 問題(generated_item)の書き出し -------------------------------------------
+
+def test_items_export_keeps_payload_and_ref_matches_attempts(tmp_path, db):
+    _play(db)
+    items = history.export_items(db)
+    refs = {i["item_ref"] for i in items}
+
+    assert len(items) == db.execute("SELECT count(*) FROM generated_item").fetchone()[0]
+    assert len(refs) == len(items)
+    assert {e["item_ref"] for e in history.export_events(db) if e["type"] == "attempt"} <= refs
+
+    assert history.append_items(tmp_path, items) == len(items)
+    assert history.append_items(tmp_path, items) == 0  # 再実行は二重にならない
+    assert history.load_items(tmp_path) == items

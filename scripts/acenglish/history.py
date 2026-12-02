@@ -269,28 +269,73 @@ def _event_path(root: Path, event: dict) -> Path:
     return root / "attempts" / f"{event['created_at'][:7]}.jsonl"
 
 
-def load_events(root: Path) -> list[dict]:
-    """sessions → attempts の順、月は昇順、同じファイル内は書かれた順で読む。"""
-    events: list[dict] = []
-    for folder in ("sessions", "attempts"):
+def _item_path(root: Path, item: dict) -> Path:
+    return root / "items" / f"{item['created_at'][:7]}.jsonl"
+
+
+def _read_folders(root: Path, folders: tuple[str, ...]) -> list[dict]:
+    """フォルダは指定順、月は昇順、同じファイル内は書かれた順で読む。"""
+    records: list[dict] = []
+    for folder in folders:
         for path in sorted((root / folder).glob("*.jsonl")):
             for line in path.read_text(encoding="utf-8").splitlines():
                 if line.strip():
-                    events.append(json.loads(line))
-    return events
+                    records.append(json.loads(line))
+    return records
+
+
+def _append(root: Path, records: list[dict], seen: set[str], key: str, path_for) -> int:
+    added = 0
+    for record in records:
+        if record[key] in seen:
+            continue
+        seen.add(record[key])
+        path = path_for(root, record)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+        added += 1
+    return added
+
+
+def load_events(root: Path) -> list[dict]:
+    return _read_folders(root, ("sessions", "attempts"))
 
 
 def append_events(root: Path, events: list[dict]) -> int:
     """未記録の uid だけを追記する。再実行しても二重に記録されない。追記した件数を返す。"""
-    seen = {e["uid"] for e in load_events(root)}
-    added = 0
-    for event in events:
-        if event["uid"] in seen:
-            continue
-        seen.add(event["uid"])
-        path = _event_path(root, event)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n")
-        added += 1
-    return added
+    return _append(root, events, {e["uid"] for e in load_events(root)}, "uid", _event_path)
+
+
+# --- 問題(generated_item) ------------------------------------------------------
+
+_ITEM_FIELDS = (
+    "review_id", "kind", "course_id", "payload", "difficulty", "reason", "generated_by",
+    "prompt_version", "source_commit", "created_at", "verified_at", "retired_at",
+)
+
+
+def export_items(connection: sqlite3.Connection) -> list[dict]:
+    """生成済みの問題を書き出す。再生成できない（Claude が書いた）本文なので正本に含める。
+
+    payload は文字列のまま保つ（item_ref の SHA1 が本文のバイト列から決まるため）。
+    """
+    items = []
+    for r in connection.execute("SELECT * FROM generated_item ORDER BY id"):
+        items.append(
+            {
+                "item_ref": item_ref(r["review_id"], r["kind"], r["created_at"], r["payload"]),
+                **{f: r[f] for f in _ITEM_FIELDS},
+                "is_ephemeral": bool(r["is_ephemeral"]),
+            }
+        )
+    return items
+
+
+def load_items(root: Path) -> list[dict]:
+    return _read_folders(root, ("items",))
+
+
+def append_items(root: Path, items: list[dict]) -> int:
+    """未記録の item_ref だけを追記する。"""
+    return _append(root, items, {i["item_ref"] for i in load_items(root)}, "item_ref", _item_path)

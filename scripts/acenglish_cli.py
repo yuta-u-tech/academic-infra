@@ -165,6 +165,20 @@ def _cmd_backup(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_history_export(args: argparse.Namespace) -> int:
+    """DB の学習記録と問題を追記ログへ書き出す（移行用。何度実行しても二重にならない）。"""
+    from acenglish import history
+
+    connection = connect(args.db)
+    try:
+        events = history.append_events(args.root, history.export_events(connection))
+        items = history.append_items(args.root, history.export_items(connection))
+    finally:
+        connection.close()
+    print(f"履歴ログ: {args.root}  追記: イベント {events} 件 / 問題 {items} 件")
+    return 0
+
+
 def _cmd_schema(args: argparse.Namespace) -> int:
     for path in write_json_schemas():
         print(f"書き出し: {path}")
@@ -332,6 +346,12 @@ def main() -> int:
     backup_parser.add_argument("--out", type=Path, help="既定: academic-english-data/backups/english-<UTC>.db")
     backup_parser.add_argument("--push", action="store_true", help="取った後 academic-english-data へ commit + push する")
     backup_parser.set_defaults(func=_cmd_backup)
+
+    history_export = subparsers.add_parser(
+        "history-export", help="学習記録と問題を追記ログ(jsonl)へ書き出す（移行用・冪等）"
+    )
+    history_export.add_argument("--root", type=Path, required=True, help="english-history の作業コピー")
+    history_export.set_defaults(func=_cmd_history_export)
 
     schema = subparsers.add_parser("schema", help="JSON Schema を書き出す")
     schema.set_defaults(func=_cmd_schema)
