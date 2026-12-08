@@ -145,7 +145,7 @@ courses:
   mathematical-optimization:
     course_name: 数理最適化
     repository: yuta-u-tech/Mathematical_Optimization
-    visibility: public
+    visibility: private
     aliases:
       - 数理最適化
       - 最適化
@@ -157,7 +157,7 @@ courses:
   applied-math-b:
     course_name: 応用数学B及び演習
     repository: yuta-u-tech/Applied_Mathematics_B
-    visibility: public
+    visibility: private
     aliases:
       - 応用数学B
       - 応用数学B及び演習
@@ -197,4 +197,16 @@ courses:
       - 計算理論
       - computation theory
     drive_folder: 計算理論および演習
+    status: pilot
+
+  linear-algebra:
+    course_name: 線形代数
+    repository: yuta-u-tech/Linear_Algebra
+    visibility: private
+    aliases:
+      - 線形代数
+      - 線型代数
+      - 線形代数学
+      - linear algebra
+    drive_folder: 線形代数
     status: pilot
