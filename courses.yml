@@ -190,3 +190,17 @@ courses:
       - linear algebra
     drive_folder: 線形代数
     status: pilot
+
+  calculus:
+    course_name: 微分積分
+    repository: yuta-u-tech/Calculus
+    visibility: private
+    aliases:
+      - 微分積分
+      - 微分積分学
+      - 微積分
+      - 微積
+      - 解析学
+      - calculus
+    drive_folder: 微分積分
+    status: pilot
